@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>WebRTC Peer Chat</title>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 2rem auto; padding: 0 1rem; }
+    #messages { border: 1px solid #ccc; height: 250px; overflow-y: auto; padding: 10px; margin: 1rem 0; border-radius: 6px; }
+    .controls { display: flex; gap: 8px; }
+    input { flex: 1; padding: 8px; }
+    button { padding: 8px 16px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h2>WebRTC Direct Chat</h2>
+  <div class="controls">
+    <input id="roomInput" placeholder="Enter shared room name (e.g. room1)" value="Room1">
+    <button id="joinBtn" onclick="joinRoom()">Connect via Bridge</button>
+  </div>
+  <p>Status: <strong id="status">Idle</strong></p>
+
+  <div id="messages"></div>
+
+  <div class="controls">
+    <input id="msgInput" placeholder="Type a message..." disabled onkeypress="if(event.key==='Enter') sendMsg()">
+    <button id="sendBtn" onclick="sendMsg()" disabled>Send</button>
+  </div>
+
+  <script>
+    // MUST match the prefix in bridge.html
+    const APP_PREFIX = "my-unique-webrtc-bridge-98234";
+    const myId = "peer-" + Math.random().toString(36).substring(2, 8);
+    let mqttClient, pc, dataChannel, currentRoom, targetPeer;
+
+    // Add free TURN credentials here later if needed for strict corporate/mobile firewalls
+    const rtcConfig = {
+      iceServers: [
+        { urls: [
+            "stun:free.expressturn.com:3478", 
+            "stun:stun.l.google.com:19302"
+           ]
+        },
+
+        {
+          urls: [
+            "turn:free.expressturn.com:3478?transport=udp",
+            "turn:free.expressturn.com:3478?transport=tcp",
+            "turns:free.expressturn.com:3478"
+          ],
+          username: "000000002111772153",
+          credential: "cBlpfsYdXobh/JzU/G2Lt2Aa7BU="
+        }
+      ]
+    };
+
+    function setStatus(text) {
+      document.getElementById("status").textContent = text;
+    }
+
+    function appendMsg(sender, text) {
+      const box = document.getElementById("messages");
+      box.innerHTML += `<div><strong>${sender}:</strong> ${text}</div>`;
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function joinRoom() {
+      currentRoom = document.getElementById("roomInput").value.trim();
+      if (!currentRoom) return;
+
+      document.getElementById("joinBtn").disabled = true;
+      setStatus("Connecting to Bridge...");
+
+      mqttClient = mqtt.connect("wss://broker.hivemq.com:8884/mqtt");
+
+      mqttClient.on("connect", () => {
+        // Listen for direct instructions from bridge.html
+        mqttClient.subscribe(`${APP_PREFIX}/${currentRoom}/direct/${myId}`);
+        // Announce presence to bridge.html
+        mqttClient.publish(`${APP_PREFIX}/${currentRoom}/join`, JSON.stringify({ peerId: myId }));
+        setStatus("Waiting for second peer...");
+      });
+
+      mqttClient.on("message", async (topic, payload) => {
+        const msg = JSON.parse(payload.toString());
+
+        if (msg.type === "paired") {
+          targetPeer = msg.targetPeer;
+          setStatus(`Paired with ${targetPeer}. Handshaking...`);
+          initWebRTC(msg.role === "caller");
+        } else if (msg.signalType === "offer") {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          sendSignal("answer", { sdp: pc.localDescription });
+        } else if (msg.signalType === "answer") {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        } else if (msg.signalType === "candidate") {
+          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        }
+      });
+    }
+
+    function sendSignal(signalType, data) {
+      mqttClient.publish(`${APP_PREFIX}/${currentRoom}/signal`, JSON.stringify({
+        from: myId,
+        to: targetPeer,
+        signalType,
+        ...data
+      }));
+    }
+
+    async function initWebRTC(isCaller) {
+      pc = new RTCPeerConnection(rtcConfig);
+
+      pc.onicecandidate = (e) => {
+        if (e.candidate) sendSignal("candidate", { candidate: e.candidate });
+      };
+
+      if (isCaller) {
+        dataChannel = pc.createDataChannel("chat");
+        setupDataChannel();
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        sendSignal("offer", { sdp: pc.localDescription });
+      } else {
+        pc.ondatachannel = (e) => {
+          dataChannel = e.channel;
+          setupDataChannel();
+        };
+      }
+    }
+
+    function setupDataChannel() {
+      dataChannel.onopen = () => {
+        setStatus("Connected Peer-to-Peer! (Direct)");
+        document.getElementById("msgInput").disabled = false;
+        document.getElementById("sendBtn").disabled = false;
+        // Bridge is no longer needed once WebRTC is open
+        mqttClient.end();
+      };
+      dataChannel.onmessage = (e) => appendMsg("Peer", e.data);
+      dataChannel.onclose = () => setStatus("Disconnected");
+    }
+
+    function sendMsg() {
+      const input = document.getElementById("msgInput");
+      if (!input.value.trim() || !dataChannel) return;
+      dataChannel.send(input.value);
+      appendMsg("You", input.value);
+      input.value = "";
+    }
+  </script>
+</body>
+</html>
